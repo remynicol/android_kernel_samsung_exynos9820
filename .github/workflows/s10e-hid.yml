@@ -1,0 +1,85 @@
+name: S10e HID kernel
+on:
+  push:
+    branches: [s10e-hid]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex build-essential libssl-dev libelf-dev libncurses-dev device-tree-compiler python3 rsync cpio liblz4-tool
+      - name: Get pinned Android Clang
+        shell: bash
+        run: |
+          set -euxo pipefail
+          toolchain="$RUNNER_TEMP/android-clang"
+          git init "$toolchain"
+          git -C "$toolchain" remote add origin https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          git -C "$toolchain" sparse-checkout init --cone
+          git -C "$toolchain" sparse-checkout set clang-r563880c
+          git -C "$toolchain" fetch --depth=1 --filter=blob:none origin 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
+          git -C "$toolchain" checkout --detach FETCH_HEAD
+          clangdir="$toolchain/clang-r563880c/bin"
+          "$clangdir/clang" --version | tee clang-version.txt
+          "$clangdir/ld.lld" --version | tee lld-version.txt
+          grep -F '14054515' clang-version.txt
+          grep -F '5e96669f06077099aa41290cdb4c5e6fa0f59349' clang-version.txt
+          echo "$clangdir" >> "$GITHUB_PATH"
+      - name: Resolve configuration and build kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p out dist
+          cp arch/arm64/configs/s10e_hid_defconfig out/.config
+          args=(O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- DTC_EXT=/usr/bin/dtc)
+          make "${args[@]}" olddefconfig
+          scripts/diffconfig arch/arm64/configs/s10e_hid_defconfig out/.config | tee dist/config-diff.txt
+          grep -qx 'CONFIG_USB_CONFIGFS_F_HID=y' out/.config
+          grep -qx 'CONFIG_USB_F_HID=y' out/.config
+          # Refuse unexpected Kconfig changes before building.
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          def parse(path):
+              result = {}
+              for line in Path(path).read_text().splitlines():
+                  m = re.fullmatch(r'(CONFIG_\w+)=(.*)', line)
+                  if m:
+                      result[m[1]] = m[2]
+                  m = re.fullmatch(r'# (CONFIG_\w+) is not set', line)
+                  if m:
+                      result[m[1]] = 'n'
+              return result
+          original = parse('arch/arm64/configs/s10e_hid_defconfig')
+          final = parse('out/.config')
+          changes = {k: (original.get(k, 'n'), final.get(k, 'n')) for k in original.keys() | final.keys() if original.get(k, 'n') != final.get(k, 'n') and k != 'CONFIG_USB_F_HID'}
+          if changes:
+              raise SystemExit(f'Unexpected configuration changes: {changes}')
+          PY
+          make -j"$(nproc)" "${args[@]}" Image 2>&1 | tee dist/build.log
+          cp out/arch/arm64/boot/Image dist/Image
+          cp out/.config dist/kernel.config
+          cp clang-version.txt lld-version.txt dist/
+          git rev-parse HEAD > dist/source-commit.txt
+          (cd dist && sha256sum Image kernel.config > SHA256SUMS)
+      - name: Upload diagnostics and kernel
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s10e-hid-kernel
+          path: |
+            dist/
+            clang-version.txt
+            lld-version.txt
+          if-no-files-found: warn
+          retention-days: 14
